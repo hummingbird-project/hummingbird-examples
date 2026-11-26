@@ -100,8 +100,7 @@ func buildRouter(requestPublisher: Publisher<String>) -> Router<AppRequestContex
                 // any existing work will be correctly cleaned up before the application exits.
                 try await withGracefulShutdownHandler {
                     // If connection if closed then this function will call the `onInboundClosed` closure
-                    try await request.body.consumeWithInboundCloseHandler { requestBody in
-
+                    try await request.body.withInboundCloseHandler {
                         // A subscription to some data source is opened
                         // This might be a database like Redis, or some other data source
                         try await requestPublisher.subscribe { stream in
