@@ -81,53 +81,56 @@ func buildRouter(requestPublisher: Publisher<String>) -> Router<AppRequestContex
         // Returns a Response that streams events to the client
         Response(
             status: .ok,
-            headers: [.contentType: "text/event-stream"],
+            headers: [
+                .contentType: "text/event-stream",
+                // Required by the SSE spec: prevents caches from storing the stream.
+                .cacheControl: "no-cache",
+            ],
             body: .init { writer in
-                // This body is an unbounded stream of data
-                // It will stay open until the client closes the connection, or the stream ends
                 let allocator = ByteBufferAllocator()
 
-                // We create a stream to pass our cancel event to
                 enum StreamResult: Sendable {
                     case event(String)
                     case cancel
+                    // SSE comment line sent every 25 s to prevent Cloud Run / proxy
+                    // idle-timeout (default 300 s) from truncating the connection when
+                    // no events are published. Clients ignore SSE comment lines.
+                    case ping
                 }
                 let (cancelStream, cancelCont) = AsyncStream.makeStream(of: StreamResult.self)
 
-                // This is a helper that will call the `onGracefulShutdown` closure
-                // when the application is shutting down.
-                // This helps ensure that the application will gracefully shut down, meaning
-                // any existing work will be correctly cleaned up before the application exits.
                 try await withGracefulShutdownHandler {
-                    // If connection if closed then this function will call the `onInboundClosed` closure
                     try await request.body.withInboundCloseHandler {
-                        // A subscription to some data source is opened
-                        // This might be a database like Redis, or some other data source
                         try await requestPublisher.subscribe { stream in
-                            // We merge the publisher stream with the cancellation stream
-                            let publishAndCancelStream = merge(cancelStream, stream.map { .event($0) })
+                            // Periodic keep-alive ping merged as the third stream.
+                            // merge() supports up to 3 streams; cancel stays separate
+                            // so the loop can exit cleanly without waiting for the timer.
+                            let pingStream = AsyncTimerSequence(
+                                interval: .seconds(25),
+                                clock: ContinuousClock()
+                            ).map { _ in StreamResult.ping }
 
-                            // This will wait for either a publish event or a cancellation event
-                            outsideLoop: for try await value in publishAndCancelStream {
-                                // A new value was received from the data source
+                            let merged = merge(
+                                cancelStream,
+                                stream.map { StreamResult.event($0) },
+                                pingStream
+                            )
+
+                            outsideLoop: for try await value in merged {
                                 switch value {
                                 case .event(let value):
-                                    // if it is a publish event we create a new ServerSentEvent with the value
-                                    // and write it to the response body
-                                    // The `await` before the `write` is used to ensure that the write is completed
-                                    // before the loop continues to await the next value
-                                    // This applies backpressure to the data source
-                                    // Depending on the implementation, the data source could buffer the messages
-                                    // in memory or suspend the production of events until the client is ready to receive them
-                                    // Additionally, data could be dropped if the client is unable to keep up with the rate of data production
                                     try await writer.write(
                                         ServerSentEvent(data: .init(string: value)).makeBuffer(
                                             allocator: allocator
                                         )
                                     )
                                 case .cancel:
-                                    // if it is a cancellation event then we exit the loop
                                     break outsideLoop
+                                case .ping:
+                                    // SSE comment — ignored by clients, resets proxy idle timer.
+                                    var buf = allocator.buffer(capacity: 10)
+                                    buf.writeString(": ping\n\n")
+                                    try await writer.write(buf)
                                 }
                             }
                         }
